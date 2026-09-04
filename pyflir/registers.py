@@ -8,6 +8,28 @@ Source: GenICam XML downloaded from a FLIR A-series / Xsc camera.
 """
 
 # ============================================================
+# PFNC pixel format codes (GenICam Pixel Format Naming Convention).
+#
+# Normative and vendor-independent. Declared in every GVSP leader packet, which
+# is the authority on what is actually on the wire -- the camera's PixelFormat
+# register only reports what was last requested, and the two can disagree.
+# Mono16 MSB-aligns this 14-bit detector's value (count = value / 4); Mono14
+# carries it directly (count = value). See Camera._count_divisor().
+# ============================================================
+PFNC_MONO8 = 0x01080001
+PFNC_MONO10 = 0x01100003
+PFNC_MONO12 = 0x01100005
+PFNC_MONO14 = 0x01100025
+PFNC_MONO16 = 0x01100007
+PFNC_NAMES = {
+    PFNC_MONO8: "Mono8",
+    PFNC_MONO10: "Mono10",
+    PFNC_MONO12: "Mono12",
+    PFNC_MONO14: "Mono14",
+    PFNC_MONO16: "Mono16",
+}
+
+# ============================================================
 # Calibration / radiometry (FLIR Xsc series)
 # ============================================================
 REG_CAL_INDEX = 0x4E062404  # active calibration block index (RW)

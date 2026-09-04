@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.abspath("../.."))
 project = "pyFlir"
 author = "Lorenzo Capponi"
 copyright = "2026, Lorenzo Capponi"
-release = "0.2.3"
+release = "0.2.4"
 extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.napoleon",
@@ -52,6 +52,9 @@ suppress_warnings = ["autodoc.duplicate_object"]
 html_theme = "sphinx_book_theme"
 html_static_path = ["_static"]
 html_title = "pyFlir"
+# Repo-root logo, reused rather than duplicated into _static.
+html_logo = "../../pyflir_logo.png"
+html_favicon = None
 html_theme_options = {
     "repository_url": "https://github.com/LolloCappo/pyFlir",
     "use_repository_button": True,

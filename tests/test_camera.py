@@ -15,6 +15,7 @@ from pyGigEVision import GVCPError
 from pyflir import registers as reg
 from pyflir.camera import Camera, CameraError, _find_matching_interface, discover
 from pyflir.genicam import RegNode
+from pyflir.registers import PFNC_MONO14
 
 
 def _snic(address, netmask, family=socket.AF_INET):
@@ -31,7 +32,7 @@ def _make_fake_connected_camera():
     cam._gvcp = MagicMock()
     cam._gvcp.read_reg.return_value = 0
     cam._gvsp = MagicMock()
-    cam._gvsp.get_frame.return_value = None
+    cam._gvsp.get_frame_with_info.return_value = None
     cam._gvsp.port = 3957
     cam._gvsp._sock.getsockname.return_value = ("169.254.1.1", 3957)
     cam.width = 320
@@ -76,7 +77,7 @@ class TestStreamingAPI:
         frame = np.zeros((256, 320), dtype=np.uint16)
 
         cam._gvsp = MagicMock()
-        cam._gvsp.get_frame.return_value = frame
+        cam._gvsp.get_frame_with_info.return_value = (frame, {"pixel_format": PFNC_MONO14})
         cam._streaming = True
 
         with (
@@ -103,7 +104,13 @@ class TestStreamingAPI:
         frame1 = np.full((256, 320), 10, dtype=np.uint16)
         frame2 = np.full((256, 320), 20, dtype=np.uint16)
         frame3 = np.full((256, 320), 30, dtype=np.uint16)
-        cam._gvsp.get_frame.side_effect = [frame1, frame2, frame3, None]
+        info = {"pixel_format": PFNC_MONO14}
+        cam._gvsp.get_frame_with_info.side_effect = [
+            (frame1, info),
+            (frame2, info),
+            (frame3, info),
+            None,
+        ]
 
         result = cam.read(latest=True, timeout=0.0)
         assert (result == 30).all()
@@ -111,7 +118,7 @@ class TestStreamingAPI:
     def test_acquire_returns_list(self):
         cam = _make_fake_connected_camera()
         frame = np.zeros((256, 320), dtype=np.uint16)
-        cam._gvsp.get_frame.return_value = frame
+        cam._gvsp.get_frame_with_info.return_value = (frame, {"pixel_format": PFNC_MONO14})
         cam._streaming = True
 
         results = cam.acquire(3, timeout=5.0)
@@ -306,6 +313,20 @@ class TestLoadCalibration:
         assert (reg.REG_PS_CALIBRATION_LOAD[0], 1) in write_calls
         assert res == {"preset": 0, "tag": "TAG", "exposure_ms": 2.354, "nuc": None}
 
+    def test_load_calibration_drops_the_calibration_cache(self):
+        """A different block is live, so cached coefficients are stale --
+        without this, counts_to_temperature() keeps using the old block."""
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.return_value = 0
+        cam._cal_cache = {"block": 7, "tmin": -20.0}
+        with (
+            patch.object(cam, "_write_string_reg"),
+            patch.object(cam, "_read_string", return_value="TAG"),
+            patch.object(cam, "read_float", return_value=2.354),
+        ):
+            cam.load_calibration(tag="TAG", nuc=False)
+        assert cam._cal_cache is None
+
     def test_load_calibration_runs_nuc_by_default(self):
         """Loading changes the integration time, so the offset must be
         re-levelled afterwards -- that is what the vendor software does on
@@ -415,34 +436,41 @@ class TestLoadCalibration:
 
 
 class TestPixelFormatDivisor:
-    """The count divisor adapts to the transport pixel format (14-bit sensor)."""
+    """The count divisor is decided by the data, and is 1 unless proven otherwise.
 
-    def test_mono16_divisor_is_4(self):
+    FLIR streams the 14-bit ADC count right-aligned in a 16-bit word, so the
+    transport value already IS the count. "Mono16" describes the container, not
+    where the value sits in it, and taking it as proof of MSB alignment divided
+    real counts by 4 -- putting the whole frame below counts_min, where
+    apply_calibration() clips every pixel to the same value and returns one flat
+    temperature. A hand at 37 C came back as a uniform 10.4 C.
+    """
+
+    def test_right_aligned_data_is_not_divided(self):
         cam = _make_fake_connected_camera()
+        rng = np.random.default_rng(0)
+        # The office-scene range that exposed this: 2660..3553, low bits varying.
+        frame = rng.integers(2660, 3554, (64, 64)).astype(np.uint16)
+        assert cam._count_divisor(frame) == 1.0
+
+    def test_pixel_format_register_cannot_force_a_divide(self):
+        cam = _make_fake_connected_camera()
+        rng = np.random.default_rng(0)
+        frame = rng.integers(2660, 3554, (64, 64)).astype(np.uint16)
         with patch.object(cam, "read_enum", return_value="Mono16"):
-            assert cam._count_divisor() == 4.0
+            assert cam._count_divisor(frame) == 1.0
 
-    def test_mono14_divisor_is_1(self):
+    def test_genuinely_shifted_data_is_divided(self):
+        """Left-shifting by 2 leaves the low two bits constant for every pixel;
+        that is the only evidence that justifies a /4."""
         cam = _make_fake_connected_camera()
-        with patch.object(cam, "read_enum", return_value="Mono14"):
-            assert cam._count_divisor() == 1.0
+        rng = np.random.default_rng(0)
+        shifted = (rng.integers(4200, 16383, (64, 64)) << 2).astype(np.uint16)
+        assert cam._count_divisor(shifted) == 4.0
 
-    def test_divisor_defaults_to_4_on_error(self):
+    def test_no_frame_means_no_divide(self):
         cam = _make_fake_connected_camera()
-        with patch.object(cam, "read_enum", side_effect=RuntimeError):
-            assert cam._count_divisor() == 4.0
-
-    def test_data_overrides_a_lying_pixel_format_register(self):
-        # The camera accepts PixelFormat=Mono14 while still streaming Mono16.
-        # A true 14-bit stream cannot exceed 16383, so data above that must be
-        # Mono16 (divisor 4) regardless of what the register claims -- otherwise
-        # counts go in 4x too high and every pixel pins at the block's tmax.
-        cam = _make_fake_connected_camera()
-        with patch.object(cam, "read_enum", return_value="Mono14"):
-            mono16 = np.full((4, 4), 48919, dtype=np.uint16)
-            assert cam._count_divisor(mono16) == 4.0
-            real14 = np.full((4, 4), 8645, dtype=np.uint16)
-            assert cam._count_divisor(real14) == 1.0
+        assert cam._count_divisor() == 1.0
 
     def test_apply_calibration_respects_divisor(self):
         cal = {
@@ -780,64 +808,64 @@ class TestNuc:
 
 
 class TestByteOrder:
-    """Pixel byte-order normalization.
+    """The wire is little-endian, and exactly one place may swap it.
 
-    GigE Vision sends pixel data big-endian; read natively on a little-endian
-    host every value comes out byte-swapped. Verified live on the A6751sc: in
-    TemperatureLinear100mK the low byte was pinned at 0x0B while the high byte
-    varied, and byte-swapping gave 23.9-24.9 C for a room-temperature scene.
+    ``start_stream()`` used to pass ``byteswap=True`` to the GVSP receiver on
+    the assumption that FLIR streams big-endian. It does not. That swap moved
+    the fine detail out of the low byte, pinning it at a constant and pushing
+    values past the 14-bit sensor range; a host-side detector was then added on
+    top to swap them back, so correctness depended on a heuristic firing. When
+    it did not fire -- the metadata row alone was enough to defeat it -- frames
+    stayed corrupted and read tens of degrees too hot.
     """
 
-    @staticmethod
-    def _scene(base=5500, spread=400, shape=(64, 64)):
-        """A plausible 14-bit scene: fine detail in the low byte."""
-        rng = np.random.default_rng(0)
-        return (base + rng.integers(0, spread, shape)).astype(np.uint16)
-
-    def test_detects_swapped_data(self):
-        native = self._scene()
-        assert not Camera._looks_byteswapped(native)
-        assert Camera._looks_byteswapped(native.byteswap())
-
-    def test_msb_aligned_data_is_not_mistaken_for_swapped(self):
-        """A genuinely left-shifted 14-bit value still gives the low byte 64
-        distinct values, well clear of the cutoff."""
-        aligned = (self._scene() << 2).astype(np.uint16)
-        assert not Camera._looks_byteswapped(aligned)
-
-    def test_auto_swaps_and_caches_decision(self):
+    def test_receiver_is_not_asked_to_swap_by_default(self, monkeypatch):
+        """The regression guard for the root cause."""
         cam = _make_fake_connected_camera()
-        swapped = self._scene().byteswap()
-        out = cam._normalize_byte_order(swapped)
-        assert cam._byte_order_detected == "swapped"
-        assert np.array_equal(out, swapped.byteswap())
-        # A later uniform frame must not flip the cached decision.
-        uniform = np.full((64, 64), 5500, dtype=np.uint16)
-        cam._normalize_byte_order(uniform)
-        assert cam._byte_order_detected == "swapped"
+        captured = {}
 
-    def test_explicit_override_wins(self):
+        class _FakeReceiver:
+            port = 50001
+
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr("pyflir.camera.GVSPReceiver", _FakeReceiver)
+        monkeypatch.setattr(cam, "_local_ip", lambda: "169.254.1.100")
+        monkeypatch.setattr(cam, "execute_command", lambda _f: None)
+        cam.start_stream()
+        assert captured["byteswap"] is False
+
+    def test_explicit_override_reaches_the_receiver(self, monkeypatch):
+        """The one escape hatch, for a model that really does send big-endian."""
         cam = _make_fake_connected_camera()
-        frame = self._scene().byteswap()
-        cam.byte_order = "native"
-        assert np.array_equal(cam._normalize_byte_order(frame), frame)
+        captured = {}
+
+        class _FakeReceiver:
+            port = 50001
+
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr("pyflir.camera.GVSPReceiver", _FakeReceiver)
+        monkeypatch.setattr(cam, "_local_ip", lambda: "169.254.1.100")
+        monkeypatch.setattr(cam, "execute_command", lambda _f: None)
         cam.byte_order = "swapped"
-        assert np.array_equal(cam._normalize_byte_order(frame), frame.byteswap())
+        cam.start_stream()
+        assert captured["byteswap"] is True
 
-    def test_reset_byte_order_forces_redetect(self):
+    def test_frames_pass_through_untouched(self):
+        """_finish_frame() must not swap; that belongs to the receiver alone."""
         cam = _make_fake_connected_camera()
-        cam._normalize_byte_order(self._scene())
-        assert cam._byte_order_detected == "native"
-        cam.reset_byte_order()
-        assert cam._byte_order_detected is None
-
-    def test_swapped_counts_fall_inside_14_bit_range(self):
-        """The point of the fix: swapped junk exceeds 14 bits, corrected data
-        does not -- which is also why the /4 'MSB alignment' divisor was only
-        ever compensating for the swap."""
-        native = self._scene()
-        assert native.max() <= 16383
-        assert native.byteswap().max() > 16383
+        rng = np.random.default_rng(0)
+        frame = (5500 + rng.integers(0, 400, (64, 64))).astype(np.uint16)
+        assert np.array_equal(cam._finish_frame(frame), frame)
 
 
 class TestMetadataRowPosition:
@@ -877,34 +905,206 @@ class TestMetadataRowPosition:
 class TestByteOrderRegressionFromHardware:
     """Locks in the actual A6751sc measurement that identified the defect.
 
-    Pointed at a room-temperature scene in TemperatureLinear100mK, the raw
-    1/50/99 percentiles were 0x9A0B / 0xA00B / 0xA40B -- low byte pinned at
-    0x0B. Byte-swapped they are 2970 / 2976 / 2980, which decode to the correct
-    room temperature. If this ever regresses, temperatures silently become
-    meaningless again.
+    Pointed at a room-temperature scene in TemperatureLinear100mK, the frames
+    coming out of the receiver read 0x9A0B / 0xA00B / 0xA40B at the 1/50/99
+    percentiles -- low byte pinned at 0x0B, which real image data never does.
+    That was the receiver's byteswap=True at work: the true little-endian
+    values are 2970 / 2976 / 2980, and those decode to the correct room
+    temperature. Read the swapped values instead and you get ~3800 C.
+
+    The office-wall report that reopened this had the same signature with the
+    constant at 0x0A: min/max/median 17930 / 39178 / 26122 = 0x460A / 0x990A /
+    0x660A, which came out as 45-77 C instead of room temperature.
     """
 
-    OBSERVED = np.array([0x9A0B, 0xA00B, 0xA40B], dtype=np.uint16)
+    SWAPPED = np.array([0x9A0B, 0xA00B, 0xA40B], dtype=np.uint16)
+    WALL_SWAPPED = np.array([17930, 26122, 39178], dtype=np.uint16)
 
-    def test_observed_frame_is_detected_as_swapped(self):
-        """A realistic TemperatureLinear frame: the scene spans only a few
-        Kelvin, so the high byte holds just the 0x9A..0xA4 seen live while the
-        low byte stays pinned at 0x0B."""
-        rng = np.random.default_rng(0)
-        hi = rng.integers(0x9A, 0xA5, (64, 64)).astype(np.uint16)
-        frame = ((hi << 8) | 0x0B).astype(np.uint16)
-        assert Camera._looks_byteswapped(frame)
-
-    def test_uniform_frame_is_not_guessed_as_swapped(self):
-        """Both bytes constant carries no evidence either way."""
-        assert not Camera._looks_byteswapped(np.full((64, 64), 0xA00B, np.uint16))
-
-    def test_swapped_values_decode_to_room_temperature(self):
-        swapped = self.OBSERVED.byteswap().astype(np.float64)
-        assert list(swapped) == [2970, 2976, 2980]
-        celsius = swapped * reg.IR_FORMAT_KELVIN_PER_COUNT[1] - 273.15
+    def test_unswapped_values_decode_to_room_temperature(self):
+        true_values = self.SWAPPED.byteswap().astype(np.float64)
+        assert list(true_values) == [2970, 2976, 2980]
+        celsius = true_values * reg.IR_FORMAT_KELVIN_PER_COUNT[1] - 273.15
         assert np.allclose(celsius, [23.85, 24.45, 24.85], atol=0.01)
 
-    def test_uncorrected_values_decode_to_nonsense(self):
-        celsius = self.OBSERVED.astype(np.float64) * 0.1 - 273.15
+    def test_swapped_values_decode_to_nonsense(self):
+        celsius = self.SWAPPED.astype(np.float64) * 0.1 - 273.15
         assert celsius.min() > 3600  # ~3800 C, the symptom originally seen
+
+    def test_swapped_frames_overflow_the_sensor_range(self):
+        """A 14-bit detector cannot exceed 16383, so anything above it is not
+        real data -- which is exactly why the /4 'MSB alignment' divisor used
+        to kick in and make the corruption look plausible instead of absurd."""
+        assert self.SWAPPED.max() > 16383
+        assert self.WALL_SWAPPED.max() > 16383
+        assert self.SWAPPED.byteswap().max() <= 16383
+        assert self.WALL_SWAPPED.byteswap().max() <= 16383
+
+    def test_wall_report_has_the_swap_signature(self):
+        """Every reported value shares one low byte; the variation that belongs
+        there has been moved into the high byte."""
+        assert {int(v) & 0xFF for v in self.WALL_SWAPPED} == {0x0A}
+        assert list(self.WALL_SWAPPED.byteswap()) == [2630, 2662, 2713]
+
+
+class TestSilentCalibrationFailuresWarn:
+    """Two paths used to produce numbers with nothing behind them."""
+
+    def test_no_loaded_calibration_warns(self):
+        cam = _make_fake_connected_camera()
+        cam._active_calibration_index = lambda: None
+        cam.read_int = lambda _f: 0
+        cam.read_float = lambda _f: 0.0
+        cam._gvcp.read_float.return_value = 0.0
+        with pytest.warns(UserWarning, match="No factory calibration is loaded"):
+            cam.get_calibration()
+
+    def test_unknown_calibration_integration_time_warns(self):
+        cam = _make_fake_connected_camera()
+        cam._cal_integration_ms = None
+        cam.get_object_params = lambda: {}
+        cam.get_calibration = lambda: {
+            "block": 0,
+            "tmin": 0.0,
+            "tmax": 100.0,
+            "counts_min": 1000,
+            "counts_max": 12000,
+            "counts_order": 1,
+            "counts_coeffs": [0.0, 1.0],
+            "counts_background": 0.0,
+            "temp_order": 1,
+            "temp_coeffs": [0.0, 0.01],
+        }
+        with pytest.warns(UserWarning, match="cannot be checked against"):
+            cam.counts_to_temperature(np.full((4, 4), 5000, dtype=np.uint16))
+
+
+class TestFlatFrameRegression:
+    """The office-scene report: a hand at ~37 C came back as a uniform 10.4 C.
+
+    Raw counts were 2660..3553 -- a real image with 893 counts of contrast. The
+    divisor was 4, which put them at 665..888, below every block's counts_min.
+    apply_calibration() clips to [counts_min, counts_max], so all 327k pixels
+    collapsed onto one value and the frame came back perfectly flat.
+    """
+
+    RAW = (2660, 3309, 3553)  # min, median, max as reported
+
+    def test_reported_counts_are_not_msb_aligned(self):
+        """The low two bits vary, so the data was never left-shifted."""
+        assert len({v & 0x3 for v in self.RAW}) > 1
+
+    def test_divisor_is_one_for_that_frame(self):
+        cam = _make_fake_connected_camera()
+        rng = np.random.default_rng(0)
+        frame = rng.integers(self.RAW[0], self.RAW[2] + 1, (64, 64)).astype(np.uint16)
+        assert cam._count_divisor(frame) == 1.0
+
+    def test_wrong_divisor_flattens_the_frame(self):
+        """Locks in the mechanism, so a future divisor change cannot revive it."""
+        from pyflir.camera import apply_calibration
+
+        cal = {
+            "block": 1,
+            "tmin": 10.0,
+            "tmax": 90.0,
+            "counts_min": 1985.0,
+            "counts_max": 12000.0,
+            "counts_order": 1,
+            "counts_coeffs": [0.0, 1.0 / 12000.0],
+            "counts_background": 0.0,
+            "temp_order": 1,
+            "temp_coeffs": [10.0, 80.0 * 12000.0 / (12000.0 - 1985.0)],
+        }
+        rng = np.random.default_rng(0)
+        frame = rng.integers(self.RAW[0], self.RAW[2] + 1, (64, 64)).astype(np.uint16)
+
+        flat = apply_calibration(frame, cal, count_divisor=4.0, method="polynomial")
+        assert flat.std() < 1e-9  # every pixel clipped to counts_min
+
+        real = apply_calibration(frame, cal, count_divisor=1.0, method="polynomial")
+        assert real.std() > 1.0  # contrast survives
+
+    def test_clipped_frame_warns(self):
+        """A flat result must never again be silent."""
+        cam = _make_fake_connected_camera()
+        cam.get_object_params = lambda: {}
+        cam.get_calibration = lambda: {
+            "block": 1,
+            "tmin": 10.0,
+            "tmax": 90.0,
+            "counts_min": 1985,
+            "counts_max": 12000,
+            "counts_order": 1,
+            "counts_coeffs": [0.0, 1.0 / 12000.0],
+            "counts_background": 0.0,
+            "temp_order": 1,
+            "temp_coeffs": [10.0, 80.0],
+        }
+        below = np.full((16, 16), 800, dtype=np.uint16)
+        with pytest.warns(UserWarning, match="below block 1's count range"):
+            cam.counts_to_temperature(below)
+
+
+class TestPerFrameCaches:
+    """frame_to_celsius() and get_calibration() are called once per displayed
+    frame. Each GVCP read is a UDP round-trip, so they cache -- and a stale
+    cache here would silently convert against the wrong calibration, which is
+    worse than being slow. Every write path that can change them must clear."""
+
+    @staticmethod
+    def _cam(ir_format=2):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.return_value = ir_format
+        return cam
+
+    def test_ir_format_is_read_once(self):
+        cam = self._cam()
+        frame = np.full((8, 8), 30000, dtype=np.uint16)
+        for _ in range(5):
+            cam.frame_to_celsius(frame)
+        assert cam._gvcp.read_reg.call_count == 1
+
+    def test_ir_format_setter_updates_the_cache(self):
+        cam = self._cam()
+        frame = np.full((8, 8), 30000, dtype=np.uint16)
+        first = cam.frame_to_celsius(frame)
+        cam.ir_format = "TemperatureLinear100mK"
+        second = cam.frame_to_celsius(frame)
+        # 10 mK -> 100 mK is a 10x change in scale; a stale cache would not move.
+        assert not np.allclose(first, second)
+
+    def test_calibration_is_read_once_then_cached(self):
+        cam = self._cam()
+        cam.read_int = lambda _f: 1
+        cam.read_float = lambda _f: 0.0
+        cam._active_calibration_index = lambda: 0
+        first = cam.get_calibration()
+        cam._gvcp.reset_mock()
+        again = cam.get_calibration()
+        assert again is first
+        assert cam._gvcp.read_reg.call_count == 0
+
+    def test_explicit_block_neither_reads_nor_fills_the_cache(self):
+        """A library query is not the live calibration."""
+        cam = self._cam()
+        cam.read_int = lambda _f: 1
+        cam.read_float = lambda _f: 0.0
+        cam._active_calibration_index = lambda: 0
+        cam.get_calibration(block=3)
+        assert cam._cal_cache is None
+
+    def test_raw_register_write_drops_the_caches(self):
+        cam = self._cam()
+        cam._ir_format_cache = 2
+        cam._cal_cache = {"block": 0}
+        cam.write_register(0x4E064E00, 1)
+        assert cam._ir_format_cache is None
+        assert cam._cal_cache is None
+
+    def test_refresh_caches_is_available(self):
+        cam = self._cam()
+        cam._ir_format_cache = 2
+        cam._cal_cache = {"block": 0}
+        cam.refresh_caches()
+        assert cam._ir_format_cache is None
+        assert cam._cal_cache is None

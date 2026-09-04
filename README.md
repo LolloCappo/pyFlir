@@ -26,8 +26,13 @@ Supported cameras:
 - **ROI / subwindow**: configurable resolution for higher frame rates
 - **Calibration blocks**: list and load temperature-range calibrations (sets the
   matching integration time, like the vendor software)
+- **Camera-side radiometry**: stream temperature directly (`ir_format`), letting
+  the camera apply its own NUC and calibration — the simplest correct path
 - **Radiometry**: emissivity, distance, atmospheric temperature, humidity
-- **One-point offset**: correct the detector offset against a known-temperature target
+- **Offset NUC**: non-destructive flat-field update (`nuc()`), run automatically
+  when a calibration is loaded
+- **Bad-pixel correction**: detect and interpolate over dead pixels
+- **One-point offset**: correct a residual bias against a known-temperature target
 - **Temperature sensors**: read all on-board thermistors
 - **File I/O**: read FLIR ATS and SFMOV recorded files
 
@@ -49,13 +54,17 @@ with Camera() as cam:
     cam.download_xml()                             # once; saves camera_<serial>.xml
     cam.load_xml("camera_xxx.xml")
     cam.load_calibration(index=0)                  # select range; sets integration time
-    cam.frame_rate  = 30.0                         # Hz
+    cam.frame_rate = 30.0                          # Hz
+    cam.ir_format  = "TemperatureLinear10mK"       # camera streams temperature
 
-    frame = cam.grab()                             # single frame -> numpy (H, W), uint16
-    frames = cam.acquire(10)                       # 10 frames -> list of (H, W)
+    frame   = cam.grab()                           # single frame -> numpy (H, W), uint16
+    celsius = cam.frame_to_celsius(frame)          # -> float64 (H, W), °C
+    frames  = cam.acquire(10)                      # 10 frames -> list of (H, W)
 ```
 
-Frames are returned as numpy arrays (uint16, H × W).
+Frames are returned as numpy arrays (uint16, H × W); `frame_to_celsius()`
+converts one to degrees Celsius. See [Temperature](#temperature) for the two
+conversion paths.
 
 ## Discovery
 
@@ -121,10 +130,48 @@ cam.load_calibration(tag="25mm, Empty, -20C - 55C") # by exact tag
 print(cam.get_calibration_block())   # index actually applied to the stream
 ```
 
-> **Note** Loading a calibration changes the integration time, which can shift
-> the detector offset so a uniform surface reads too hot by a constant. The
-> conversion is still correct — use `set_offset_reference()` (below) to remove
-> the offset, or simply leave the camera in its factory-booted calibration.
+> **Note** Loading a calibration changes the integration time, which shifts the
+> detector offset. `load_calibration()` runs an offset NUC afterwards to correct
+> for that (pass `nuc=False` to skip it). The flag is in the field of view for a
+> few seconds during the call, so frames captured then show the flag, not the scene.
+
+## Temperature
+
+Two ways to get degrees Celsius. Prefer the first.
+
+**Let the camera do it.** In a `TemperatureLinear` mode the camera applies its
+own NUC, calibration and object parameters and streams temperature directly, so
+the host conversion is a single rescale — no polynomial, no count scaling, no
+clipping:
+
+```python
+cam.load_calibration(index=0)                # range + its integration time
+cam.ir_format = "TemperatureLinear10mK"      # or "TemperatureLinear100mK"
+
+celsius = cam.frame_to_celsius(cam.grab())   # count * 0.01 - 273.15
+```
+
+**Or convert on the host** from raw counts, if you need the counts themselves:
+
+```python
+cam.ir_format = "Radiometric"                # stream raw ADC counts
+frame = cam.grab()
+temp  = cam.counts_to_temperature(frame)     # applies the calibration polynomial
+```
+
+A calibration is only valid between its own `counts_min`/`counts_max`; pixels
+outside are clipped rather than extrapolated. `check_scene_fit()` reports how
+much of the scene fits the loaded block and suggests a better one.
+
+## Offset NUC
+
+```python
+cam.nuc()                       # non-destructive flat-field offset update
+print(cam.get_auto_nuc_config()) # the camera also re-levels itself periodically
+```
+
+`load_calibration()` calls this for you. It updates *offset* only, leaving the
+factory gain coefficients untouched.
 
 ## Radiometry
 
@@ -162,10 +209,10 @@ for name, celsius in cam.get_temperatures().items():
 
 ## One-point offset
 
-pyFlir does not manage the camera's on-board NUC (that stays as the camera boots
-it). The calibration conversion is exact, but the detector offset can leave a
-uniform surface reading too hot by a constant. Correct it against a target whose
-temperature you know:
+`load_calibration()` already runs an offset NUC, and `nuc()` re-runs one on
+demand, so this is only for a *residual* bias that survives both. If a uniform
+surface still reads consistently off by a constant, correct it against a target
+whose temperature you know:
 
 ```python
 # Point the camera at a known-temperature target filling the centre

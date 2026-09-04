@@ -29,11 +29,20 @@ Quick start
     from pyflir import Camera
 
     with Camera() as cam:
-        cam.download_xml()              # once; saves camera_<serial>.xml
+        cam.download_xml()                     # once; saves camera_<serial>.xml
         cam.load_xml("camera_xxx.xml")
-        cam.frame_rate  = 30.0          # Hz
-        cam.exposure_ms = 8.0           # ms
-        frame = cam.grab()              # numpy array (H, W), uint16
+
+        # Select a temperature range. This also sets the integration time the
+        # calibration was fit at -- the two belong together, so do not set
+        # exposure independently.
+        cam.load_calibration(index=0)
+        cam.frame_rate = 30.0                  # Hz
+
+        # Let the camera do the radiometry and stream temperature directly.
+        cam.ir_format = "TemperatureLinear10mK"
+
+        frame   = cam.grab()                   # numpy array (H, W), uint16
+        celsius = cam.frame_to_celsius(frame)  # degrees C
 
 License: MIT.
 

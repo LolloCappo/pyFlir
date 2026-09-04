@@ -4,6 +4,147 @@ Changelog
 Unreleased
 ----------
 
+Version 0.2.4 (2026-09-04)
+--------------------------
+
+.. warning::
+
+   **Behaviour change, again, and in the opposite direction from 0.2.3.**
+   Frames were being byte-swapped twice: once by the GVSP receiver, once on the
+   host. Both swaps are gone. Values from :meth:`~pyflir.Camera.grab` /
+   :meth:`~pyflir.Camera.read` now match what the camera actually sends. Any
+   thresholds or recordings derived from 0.2.3 output taken while the host-side
+   detector *failed* to fire are wrong and must be re-derived.
+
+- **Packaging: pinned ``hatchling<1.28``.** From 1.28 hatchling emits
+  ``Metadata-Version: 2.5``, which the current ``packaging``/``twine`` reject
+  ("'2.5' is not a valid metadata version"). That failed the release workflow's
+  ``twine check`` step before anything could be uploaded. 1.27.x emits 2.4,
+  which passes. Lift the pin once twine accepts 2.5.
+
+- **Documentation brought back in line with the API.** The quick starts in
+  ``PYPI_README.rst``, the docs landing page and ``getting_started`` all set
+  ``exposure_ms`` directly without loading a calibration -- the exact thing
+  that desyncs counts from the calibration polynomial, and which the setter now
+  warns about. All of them now use :meth:`~pyflir.Camera.load_calibration`,
+  which sets the range and its integration time together.
+
+  The README gained a **Temperature** section covering the two conversion paths
+  (camera-side ``TemperatureLinear`` first, host-side polynomial second) and an
+  **Offset NUC** section; its feature list now mentions camera-side radiometry,
+  :meth:`~pyflir.Camera.nuc` and bad-pixel correction. Two stale claims were
+  corrected: that pyFlir "does not manage the camera's on-board NUC" (it runs
+  one on every calibration load) and that loading a calibration leaves a
+  constant offset uncorrected (``load_calibration()`` NUCs afterwards).
+
+  The ``examples/`` directory has been removed, along with its documentation
+  page. It advertised seven scripts of which only one existed, and described the
+  removed ``trigger_nuc()``. ``Showcase.ipynb`` and the documentation cover the
+  same ground and are kept current. The documentation site now shows the
+  project logo.
+
+- **The camera streams little-endian; pyFlir was swapping it twice.**
+  ``start_stream()`` had passed ``byteswap=True`` to the GVSP receiver since the
+  first commit, on the untested assumption that "FLIR sends Mono16 big-endian".
+  It does not -- little-endian is the GigE Vision default, the pyGigEVision
+  default, and what pyTelops uses on the same transport.
+
+  That swap is what corrupted frames. It moved the fine detail that belongs in
+  the low byte into the high byte, leaving the low byte pinned at a constant
+  and pushing values past the 14-bit sensor range. 0.2.3 diagnosed the
+  *symptom* correctly but attributed it to the wire and added a **second**
+  host-side swap (``Camera.byte_order = "auto"`` plus ``_looks_byteswapped()``)
+  to undo it. Two swaps cancel, so results were right whenever the detector
+  fired -- and silently wrong whenever it did not.
+
+  It did not fire on a real frame. The heuristic required the low byte to hold
+  fewer than 16 distinct values, and it ran *before* the metadata row was
+  stripped. That row's ~35 telemetry fields contribute their own low bytes,
+  pushing the count to ~36 and vetoing the swap. The frame then kept the
+  receiver's corruption, exceeded 16383, and tripped
+  ``_count_divisor()``'s "must be MSB-aligned" backstop, so a ``/4`` made the
+  garbage look plausible: an office wall reported 45.0 / 60.3 / 77.5 °C from
+  raw ``0x460A / 0x660A / 0x990A`` -- one constant low byte, ``0x0A``.
+
+  Both swaps are now removed. ``Camera.byte_order`` remains as an explicit
+  ``"native"`` (default) / ``"swapped"`` override and is applied in exactly one
+  place -- the receiver's own flag -- so a frame can no longer be swapped
+  twice. ``reset_byte_order()`` and the ``"auto"`` mode are gone; there is
+  nothing left to detect.
+
+- **Live display was making tens of GVCP round-trips per frame.**
+  :meth:`~pyflir.Camera.frame_to_celsius` re-read the ``IRFormat`` register on
+  every frame, and in Radiometric mode :meth:`~pyflir.Camera.get_calibration`
+  walked the whole factory calibration library over GVCP to find the loaded
+  block -- for values that only change when a calibration is loaded. Each read
+  is a UDP round-trip, which is the difference between a live view and a
+  slideshow. Both are cached now, and cleared by every write path that can
+  change them (the ``ir_format`` setter, :meth:`~pyflir.Camera.load_calibration`,
+  raw :meth:`~pyflir.Camera.write_register` / ``write_float_register``, and
+  :meth:`~pyflir.Camera.disconnect`). :meth:`~pyflir.Camera.refresh_caches`
+  clears them by hand if the camera is reconfigured behind pyFlir's back.
+  Passing an explicit ``block=`` to ``get_calibration()`` is a library query, so
+  it neither reads nor fills the cache.
+
+- **Two per-frame numpy costs removed.** ``_strip_metadata()`` took the median
+  of the whole frame (~4 ms at 640x513) before deciding which end the metadata
+  row sits on, even though the zero-fraction test that actually fires on this
+  camera does not need it; it is now computed only in the fallback branch
+  (~0.01 ms in the normal case). The Tk viewer in :mod:`pyflir.gui` took two
+  separate full-frame percentiles per frame (~7 ms) to set the colour scale;
+  it now takes one pass over a 1/16 subsample (~0.3 ms), which picks the same
+  display range -- this only sets the colour scale, it is not a measurement.
+
+- The Showcase notebook's live-view cell now blits (redrawing only the image
+  rather than re-rendering axes, ticks and colorbar every frame), rescales the
+  colour range periodically instead of every frame, and prints a per-frame
+  breakdown of time spent waiting for frames vs converting vs drawing.
+
+- **The ``/4`` "MSB alignment" divisor was a fiction, and it flattened whole
+  frames.** FLIR streams the 14-bit ADC count *right-aligned* in a 16-bit word:
+  the transport value already is the count. ``Mono16`` describes the container,
+  not where the value sits inside it, so taking it as proof of a left shift was
+  wrong -- and the divisor defaulted to 4.
+
+  The failure is not a subtle bias. Dividing right-aligned counts by 4 puts the
+  entire frame below the calibration's ``counts_min``, and
+  :func:`~pyflir.apply_calibration` clips to ``[counts_min, counts_max]``, so
+  every pixel lands on the same value. The result is a perfectly uniform image
+  that still looks like a measurement: a hand at ~37 °C reported as a flat
+  10.4 °C from raw counts of 2660-3553, which the divisor turned into 665-888
+  against a block starting at ~1985.
+
+  ``_count_divisor()`` now decides from the data, using a fact rather than a
+  threshold: a left shift by 2 leaves the bottom two bits constant for every
+  pixel, and real 14-bit data varies there. It returns 1.0 unless the frame is
+  provably shifted, and consults neither the register nor the leader.
+  ``apply_calibration``'s ``count_divisor`` parameter now defaults to 1.0.
+
+- **A frame that clips into flatness now says so.**
+  :meth:`~pyflir.Camera.counts_to_temperature` warns when more than half the
+  pixels fall outside the loaded block's count range, naming the block, its
+  range, and the scene's actual span. A uniform result is the single most
+  misleading output this driver can produce, and it was silent.
+
+- **The GVSP leader's pixel format is recorded for diagnostics.**
+  :meth:`~pyflir.Camera.read` and :meth:`~pyflir.Camera.acquire` store it in
+  ``Camera.last_pixel_format``. The register reports what was last *requested*
+  and can disagree with the stream, so the leader is the one worth looking at
+  when something is off -- but nothing in the conversion path depends on it.
+  PFNC codes are in :mod:`pyflir.registers` (``PFNC_MONO14``, ``PFNC_MONO16``,
+  ``PFNC_NAMES``).
+
+- **Two silent calibration failures now warn.**
+  :meth:`~pyflir.Camera.get_calibration` fell through to whichever block the
+  browse cursor happened to sit on when no ``PS{n}CalibrationTag`` matched --
+  which is the state when no factory calibration is loaded at all, observed
+  live on this camera. The returned coefficients are then not the ones the
+  stream uses and every temperature from them is meaningless; it says so now.
+  Likewise :meth:`~pyflir.Camera.counts_to_temperature` skipped its
+  integration-time mismatch check entirely when
+  ``load_calibration()`` had not run in the session, quietly implying the
+  integration time had been verified when nothing had been checked.
+
 Version 0.2.3 (2026-07-24)
 --------------------------
 

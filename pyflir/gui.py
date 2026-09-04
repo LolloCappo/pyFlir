@@ -201,9 +201,13 @@ class LiveView:
         if frame is not None and frame.size > 0:
             self._current_frame = frame.astype(np.float32)
 
-            # Percentile normalization
-            vmin = float(np.percentile(self._current_frame, 1))
-            vmax = float(np.percentile(self._current_frame, 99))
+            # Percentile normalization. Two full-frame percentiles cost ~7 ms
+            # per frame at 640x512, which is a real slice of the frame budget
+            # in a display loop. A 1/16 subsample gives the same display range
+            # to well under a count for ~0.3 ms -- this only sets the colour
+            # scale, it is not a measurement.
+            sample = self._current_frame[::4, ::4]
+            vmin, vmax = (float(v) for v in np.percentile(sample, [1, 99]))
             self._vmin = vmin
             self._vmax = vmax
 

@@ -33,8 +33,13 @@ Discover cameras on all host network interfaces, then connect and grab a frame:
     with Camera() as cam:
         cam.download_xml()              # download once; saves camera_<serial>.xml
         cam.load_xml("camera_xxx.xml")  # or use a cached copy from docs/
-        cam.frame_rate  = 30.0
-        cam.exposure_ms = 8.0
+
+        # Selecting a range also sets the integration time the calibration was
+        # fit at. Set exposure independently and counts no longer match the
+        # calibration, which biases every temperature.
+        cam.load_calibration(index=0)
+        cam.frame_rate = 30.0
+
         frame = cam.grab()
         print(frame.shape, frame.dtype)   # e.g. (512, 640) uint16
 

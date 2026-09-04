@@ -45,24 +45,24 @@ class TestApplyCalibration:
     """Unit tests for apply_calibration()."""
 
     def test_midpoint_celsius_output(self):
-        # 14-bit midpoint: raw uint16 = 8191 * 4 = 32764 (MSB-aligned)
+        # 14-bit midpoint, right-aligned as the camera sends it
         # Expected T ≈ midpoint of [-20, 55] = 17.5°C
         cal = _make_cal()
-        raw = np.array([[32764]], dtype=np.uint16)
+        raw = np.array([[8191]], dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert abs(float(result[0, 0]) - 17.5) < 0.2
 
     def test_tmin_at_counts_min(self):
-        # counts_min * 4 → T = tmin
+        # counts_min → T = tmin
         cal = _make_cal(tmin=-20.0, tmax=55.0, counts_min=0.0, counts_max=16383.0)
         raw = np.array([[0]], dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert abs(float(result[0, 0]) - (-20.0)) < 0.1
 
     def test_tmax_at_counts_max(self):
-        # counts_max * 4 → T = tmax
+        # counts_max → T = tmax
         cal = _make_cal(tmin=-20.0, tmax=55.0, counts_min=0.0, counts_max=16383.0)
-        raw = np.array([[16383 * 4]], dtype=np.uint16)
+        raw = np.array([[16383]], dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert abs(float(result[0, 0]) - 55.0) < 0.2
 
@@ -76,7 +76,7 @@ class TestApplyCalibration:
 
     def test_kelvin_output_midpoint(self):
         cal = _make_cal(kelvin_output=True)
-        raw = np.array([[8191 * 4]], dtype=np.uint16)
+        raw = np.array([[8191]], dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert abs(float(result[0, 0]) - 17.5) < 0.2
 
@@ -89,7 +89,7 @@ class TestApplyCalibration:
 
     def test_output_shape_single_pixel(self):
         cal = _make_cal()
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert result.shape == (1, 1)
 
@@ -97,20 +97,30 @@ class TestApplyCalibration:
         # Temperature must increase with counts.
         cal = _make_cal()
         counts_14bit = np.linspace(100, 16200, 50)
-        raw = (counts_14bit * 4).astype(np.uint16).reshape(1, -1)
+        raw = counts_14bit.astype(np.uint16).reshape(1, -1)
         result = apply_calibration(raw, cal)
         diffs = np.diff(result[0])
         assert np.all(diffs > 0), "Temperature must be monotonically increasing"
 
-    def test_msb_alignment_divides_by_4(self):
-        # Two frames: same 14-bit value, one given as MSB-aligned uint16 (×4).
-        # They must produce the same temperature after /4 correction.
+    def test_explicit_divisor_undoes_msb_alignment(self):
+        """count_divisor=4 is for a genuinely left-shifted stream only.
+
+        It is no longer the default. FLIR streams the 14-bit count
+        right-aligned, and dividing that by 4 drops every pixel below
+        counts_min, where the clip collapses the frame to one flat value.
+        """
         cal = _make_cal()
         adc_14bit = 8000
         raw_msb = np.array([[adc_14bit * 4]], dtype=np.uint16)
-        # Force a 14-bit input (no /4 in polynomial — just check that x/4 is used)
-        # Computed reference: T = tmin + adc_14bit/counts_max * (tmax - tmin)
-        result = apply_calibration(raw_msb, cal)
+        result = apply_calibration(raw_msb, cal, count_divisor=4.0)
+        expected = -20.0 + (adc_14bit / 16383.0) * 75.0
+        assert abs(float(result[0, 0]) - expected) < 0.2
+
+    def test_right_aligned_counts_are_used_as_is(self):
+        """The default path: the transport value already IS the ADC count."""
+        cal = _make_cal()
+        adc_14bit = 8000
+        result = apply_calibration(np.array([[adc_14bit]], dtype=np.uint16), cal)
         expected = -20.0 + (adc_14bit / 16383.0) * 75.0
         assert abs(float(result[0, 0]) - expected) < 0.2
 
@@ -125,7 +135,7 @@ class TestApplyCalibration:
         cal = _make_cal(tmin=-20.0, tmax=55.0, counts_min=0.0, counts_max=16383.0)
         # 14-bit counts for 23°C with linear mapping: 43/75 * 16383 ≈ 9385
         raw_14bit = int((23 - (-20)) / 75.0 * 16383)
-        raw = np.array([[raw_14bit * 4]], dtype=np.uint16)
+        raw = np.array([[raw_14bit]], dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert abs(float(result[0, 0]) - 23.0) < 0.5
 
@@ -133,14 +143,14 @@ class TestApplyCalibration:
 class TestApplyCalibrationEdgeCases:
     def test_uniform_frame_gives_uniform_temperature(self):
         cal = _make_cal()
-        val = 8000 * 4
+        val = 8000
         raw = np.full((8, 8), val, dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert result.std() < 1e-9
 
     def test_integer_input_accepted(self):
         cal = _make_cal()
-        raw = np.array([[10000 * 4]], dtype=np.uint16)
+        raw = np.array([[10000]], dtype=np.uint16)
         result = apply_calibration(raw, cal)
         assert result is not None
         assert np.isfinite(result).all()
@@ -152,7 +162,7 @@ class TestApplyCalibrationBackground:
     def test_background_subtraction_exact(self):
         # Linear cal: W = x / counts_max, T = tmin + (tmax - tmin) * W.
         # Subtracting `background` from W shifts T by -background * (tmax - tmin).
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         cal_ref = _make_cal(counts_background=0.0)
         cal_bg = _make_cal(counts_background=0.1)
         result_ref = apply_calibration(raw, cal_ref)
@@ -161,7 +171,7 @@ class TestApplyCalibrationBackground:
         assert abs((float(result_ref[0, 0]) - float(result_bg[0, 0])) - expected_shift) < 1e-6
 
     def test_zero_background_is_unaffected(self):
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         cal = _make_cal(counts_background=0.0)
         result = apply_calibration(raw, cal)
         assert abs(float(result[0, 0]) - 17.5) < 0.2
@@ -172,14 +182,14 @@ class TestApplyCalibrationClipAndStatus:
 
     def test_in_range_status_ok(self):
         cal = _make_cal()
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         _, status = apply_calibration(raw, cal, return_status=True)
         assert status[0, 0] == STATUS_OK
 
     def test_underflow_clips_and_flags(self):
         cal = _make_cal(counts_min=1000.0, counts_max=16383.0)
-        raw_below = np.array([[500 * 4]], dtype=np.uint16)
-        raw_at_min = np.array([[1000 * 4]], dtype=np.uint16)
+        raw_below = np.array([[500]], dtype=np.uint16)
+        raw_at_min = np.array([[1000]], dtype=np.uint16)
         temp_below, status = apply_calibration(raw_below, cal, return_status=True)
         temp_at_min = apply_calibration(raw_at_min, cal)
         assert status[0, 0] == STATUS_UNDERFLOW
@@ -187,8 +197,8 @@ class TestApplyCalibrationClipAndStatus:
 
     def test_overflow_clips_and_flags(self):
         cal = _make_cal(counts_min=0.0, counts_max=10000.0)
-        raw_above = np.array([[15000 * 4]], dtype=np.uint16)
-        raw_at_max = np.array([[10000 * 4]], dtype=np.uint16)
+        raw_above = np.array([[15000]], dtype=np.uint16)
+        raw_at_max = np.array([[10000]], dtype=np.uint16)
         temp_above, status = apply_calibration(raw_above, cal, return_status=True)
         temp_at_max = apply_calibration(raw_at_max, cal)
         assert status[0, 0] == STATUS_OVERFLOW
@@ -213,21 +223,21 @@ class TestApplyCalibrationObjectParameters:
 
     def test_default_params_unchanged_from_no_correction(self):
         cal = _make_cal()
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         result_default = apply_calibration(raw, cal)
         result_explicit = apply_calibration(raw, cal, emissivity=1.0, tau=1.0)
         assert abs(float(result_default[0, 0]) - float(result_explicit[0, 0])) < 1e-9
 
     def test_reflected_temp_only_matters_when_emissivity_below_one(self):
         cal = _make_cal()
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         r_cold = apply_calibration(raw, cal, emissivity=0.9, tau=1.0, refl_temp_c=0.0)
         r_hot = apply_calibration(raw, cal, emissivity=0.9, tau=1.0, refl_temp_c=50.0)
         assert not np.isclose(float(r_cold[0, 0]), float(r_hot[0, 0]))
 
     def test_atm_temp_only_matters_when_tau_below_one(self):
         cal = _make_cal()
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         r_cold = apply_calibration(raw, cal, emissivity=1.0, tau=0.9, atm_temp_c=0.0)
         r_hot = apply_calibration(raw, cal, emissivity=1.0, tau=0.9, atm_temp_c=50.0)
         assert not np.isclose(float(r_cold[0, 0]), float(r_hot[0, 0]))
@@ -239,7 +249,7 @@ class TestApplyCalibrationObjectParameters:
         tmin, tmax, counts_max = -20.0, 55.0, 16383.0
         cal = _make_cal(tmin=tmin, tmax=tmax, counts_min=0.0, counts_max=counts_max)
         raw_14bit = 8192
-        raw = np.array([[raw_14bit * 4]], dtype=np.uint16)
+        raw = np.array([[raw_14bit]], dtype=np.uint16)
         emissivity, tau = 0.9, 0.95
         refl_temp_c, atm_temp_c = 20.0, 15.0
 
@@ -282,20 +292,20 @@ class TestApplyCalibrationRBF:
         expected_c = b / np.log(r / count + f) - 273.15  # FLIR: T_K = B/ln(R/rad + F)
         assert -50.0 < expected_c < 500.0  # guard: in range, so no clamp
         raw = np.full((2, 2), count, dtype=np.uint16)
-        out = apply_calibration(raw, cal, count_divisor=1.0, method="rbf")
+        out = apply_calibration(raw, cal, method="rbf")
         assert abs(float(out.mean()) - expected_c) < 1e-6
 
     def test_rbf_differs_from_polynomial(self):
         cal = self._rbf_cal(213300.0, 1400.0, 0.0)
         raw = np.full((2, 2), 5000, dtype=np.uint16)
-        t_rbf = float(apply_calibration(raw, cal, count_divisor=1.0, method="rbf").mean())
-        t_poly = float(apply_calibration(raw, cal, count_divisor=1.0, method="polynomial").mean())
+        t_rbf = float(apply_calibration(raw, cal, method="rbf").mean())
+        t_poly = float(apply_calibration(raw, cal, method="polynomial").mean())
         assert not np.isclose(t_rbf, t_poly)
 
     def test_rbf_falls_back_to_polynomial_without_coeffs(self):
         # A cal dict lacking r/b/f (e.g. cached) must not blow up under method=rbf.
         cal = _make_cal()  # no r/b/f
-        raw = np.array([[8192 * 4]], dtype=np.uint16)
+        raw = np.array([[8192]], dtype=np.uint16)
         out_rbf = apply_calibration(raw, cal, method="rbf")
         out_poly = apply_calibration(raw, cal, method="polynomial")
         assert np.isclose(float(out_rbf[0, 0]), float(out_poly[0, 0]))
@@ -306,20 +316,20 @@ class TestApplyCalibrationClipOption:
 
     def test_clip_true_pins_out_of_range_to_endpoints(self):
         cal = _make_cal(tmin=-20.0, tmax=55.0, counts_min=2000.0, counts_max=12000.0)
-        over = np.full((2, 2), 15000 * 4, dtype=np.uint16)  # above counts_max
+        over = np.full((2, 2), 15000, dtype=np.uint16)  # above counts_max
         out = apply_calibration(over, cal, clip=True)
         assert np.allclose(out, 55.0)
 
     def test_clip_false_marks_out_of_range_nan(self):
         cal = _make_cal(tmin=-20.0, tmax=55.0, counts_min=2000.0, counts_max=12000.0)
-        over = np.full((2, 2), 15000 * 4, dtype=np.uint16)
-        under = np.full((2, 2), 100 * 4, dtype=np.uint16)
+        over = np.full((2, 2), 15000, dtype=np.uint16)
+        under = np.full((2, 2), 100, dtype=np.uint16)
         assert np.all(np.isnan(apply_calibration(over, cal, clip=False)))
         assert np.all(np.isnan(apply_calibration(under, cal, clip=False)))
 
     def test_clip_false_leaves_in_range_untouched(self):
         cal = _make_cal(tmin=-20.0, tmax=55.0, counts_min=2000.0, counts_max=12000.0)
-        mid = np.full((2, 2), 7000 * 4, dtype=np.uint16)
+        mid = np.full((2, 2), 7000, dtype=np.uint16)
         a = apply_calibration(mid, cal, clip=True)
         b = apply_calibration(mid, cal, clip=False)
         assert np.allclose(a, b)

@@ -1,10 +1,15 @@
 [build-system]
-requires = ["hatchling"]
+# Pinned below 1.28: from that release hatchling emits Metadata-Version 2.5,
+# which the current packaging/twine reject ("'2.5' is not a valid metadata
+# version"). That fails the release workflow's `twine check` step before the
+# package is ever uploaded. 1.27.x emits 2.4, which passes. Lift the pin once
+# twine accepts 2.5.
+requires = ["hatchling<1.28"]
 build-backend = "hatchling.build"
 
 [project]
 name = "pyFlir"
-version = "0.2.3"
+version = "0.2.4"
 description = "Pure-Python driver for FLIR thermal cameras over GigE Vision"
 readme = "PYPI_README.rst"
 license = "MIT"
@@ -83,7 +88,6 @@ include = [
     "pyflir/",
     "tests/",
     "docs/",
-    "examples/",
     "README.md",
     "PYPI_README.rst",
     "LICENSE",

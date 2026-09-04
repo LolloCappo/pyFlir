@@ -218,12 +218,16 @@ class Camera:
         # NUC bad-pixel map is incomplete for an aged detector.
         self.bad_pixel_mask: np.ndarray | None = None
         self.correct_bad_pixels: bool = False
-        # Pixel byte order: "auto" (detect once from the first frame),
-        # "native", or "swapped". GigE Vision sends pixel data big-endian, so
-        # on a little-endian host the values arrive byte-swapped and are
-        # physically meaningless until corrected -- see _looks_byteswapped().
-        self.byte_order: str = "auto"
-        self._byte_order_detected: str | None = None
+        # Pixel byte order on the wire: "native" (little-endian, the GigE
+        # Vision default and what this camera sends) or "swapped". Applied in
+        # exactly one place -- the GVSP receiver's own byteswap flag, set in
+        # start_stream() -- so a frame can never be swapped twice. See the
+        # comment there for why the old "big-endian" assumption was wrong.
+        self.byte_order: str = "native"
+        # PFNC pixel format code from the GVSP leader of the last frame. The
+        # leader states what is actually on the wire, unlike the PixelFormat
+        # register, which reports what was last *requested*.
+        self.last_pixel_format: int | None = None
         # Host-side one-point radiometric offset, in 14-bit counts, applied by
         # counts_to_temperature() before the conversion. This is a last-resort
         # workaround for a residual bias against a known-temperature target;
@@ -236,6 +240,13 @@ class Camera:
         # warns if the two have since diverged. None = unknown (nothing loaded
         # through load_calibration this session).
         self._cal_integration_ms: float | None = None
+        # Caches for the two things a display loop would otherwise re-read from
+        # the camera on every single frame. Each GVCP read is a UDP round-trip,
+        # so this is the difference between a live view and a slideshow. Both
+        # are invalidated by every write path that can change them: the
+        # ir_format setter, load_calibration(), and connect()/disconnect().
+        self._ir_format_cache: int | None = None
+        self._cal_cache: dict | None = None
 
     # ------------------------------------------------------------------
     # Context manager
@@ -375,6 +386,7 @@ class Camera:
         """Stop streaming (if active), release CCP control, close sockets."""
         if self._streaming:
             self.stop_stream()
+        self.refresh_caches()
         if self._gvcp:
             self._gvcp.disconnect()
             self._gvcp = None
@@ -527,13 +539,27 @@ class Camera:
 
         local_ip = self._local_ip()
 
-        # FLIR cameras send Mono16 data in big-endian byte order;
-        # byteswap=True corrects for little-endian host systems.
+        # GVSP pixel data is little-endian, so no swap: this is the
+        # pyGigEVision default and what pyTelops uses on the same transport.
+        #
+        # This used to pass byteswap=True, on the untested assumption that
+        # "FLIR sends Mono16 big-endian". It does not, and the swap corrupted
+        # every frame: the fine detail that belongs in the low byte was moved
+        # into the high byte, leaving the low byte pinned at a constant (0x0A
+        # / 0x0B / 0x15 in the sessions where this was seen) and pushing values
+        # past the 14-bit sensor range. The give-away is that constant low
+        # byte -- real image data varies there, and a 14-bit ADC cannot produce
+        # values quantised to steps of 256.
+        #
+        # Reading it back little-endian gives the correct room temperature; the
+        # host-side re-swap that used to compensate for this has been removed
+        # along with the flag, so the swap now happens in one place or not at
+        # all. Set Camera.byte_order = "swapped" for a model that truly needs it.
         self._gvsp = GVSPReceiver(
             local_ip=local_ip,
             gvcp_client=self._gvcp,
             packet_size=packet_size,
-            byteswap=True,
+            byteswap=(self.byte_order == "swapped"),
         )
         self._gvsp.start()
         dest_port = self._gvsp.port
@@ -589,13 +615,16 @@ class Camera:
             return frame
         interior = frame[n : frame.shape[0] - n]
         if interior.size:
-            ref = np.median(interior)
             top_zero = float(np.mean(frame[:n] == 0))
             bot_zero = float(np.mean(frame[-n:] == 0))
             if top_zero != bot_zero:
                 leading = top_zero > bot_zero
             else:
-                # Fall back on distance from the typical pixel value.
+                # Fall back on distance from the typical pixel value. The
+                # interior median is only computed here: it is a full-frame
+                # sort, ~4 ms at 640x513, and this branch is not the one that
+                # fires on a camera whose metadata row is mostly zeros.
+                ref = np.median(interior)
                 leading = abs(np.median(frame[:n]) - ref) > abs(np.median(frame[-n:]) - ref)
         else:
             leading = False
@@ -605,77 +634,25 @@ class Camera:
         self.last_metadata_rows = frame[-n:]
         return frame[:-n]
 
-    @staticmethod
-    def _looks_byteswapped(frame: np.ndarray) -> bool:
-        """Detect big-endian pixel data read as little-endian (or vice versa).
+    def refresh_caches(self) -> None:
+        """Drop the cached IR format and calibration, forcing a re-read.
 
-        GigE Vision transmits multi-byte pixel values most-significant-byte
-        first. Decoded with the host's native (little-endian) order, every
-        pixel comes out byte-swapped -- which is not obviously wrong-looking in
-        aggregate, but makes the values physically meaningless.
-
-        The tell is the *byte planes*. In a correctly ordered image the low byte
-        carries fine detail and takes essentially all 256 values, while the high
-        byte spans only the scene's coarse range. Swapped, that inverts: the low
-        byte holds what was really the high byte of a narrow-range quantity, so
-        it collapses to a handful of distinct values while the low byte's full
-        spread lands in the high byte.
-
-        Observed live on the A6751sc (room scene): the low byte was pinned at
-        ``0x15`` in Radiometric mode and ``0x0B`` in TemperatureLinear100mK,
-        with the high byte varying across its full range. Byte-swapping the
-        latter gave 23.9-24.9 °C, the correct room temperature.
-
-        The decision is a *ratio*, not an absolute count on the high byte: in
-        TemperatureLinear the whole scene spans only a few Kelvin, so even
-        swapped it puts just a few dozen values in the high byte. Requiring the
-        high byte to be several times richer than the low byte catches that case
-        while still rejecting a perfectly uniform frame (both bytes constant),
-        where swapping would be a guess.
-
-        The low-byte cutoff also sits well clear of genuinely MSB-aligned data:
-        a 14-bit value shifted left by 2 still gives the low byte 64 distinct
-        values -- every multiple of 4 -- far above the threshold here.
+        :meth:`frame_to_celsius` and :meth:`get_calibration` cache what would
+        otherwise be tens of GVCP round-trips per displayed frame. Every pyFlir
+        write path that can change them clears them already; call this if the
+        camera was reconfigured behind pyFlir's back -- by another application,
+        or by a raw :meth:`write_register`.
         """
-        if frame.dtype.itemsize != 2 or frame.size < 256:
-            return False
-        flat = frame.ravel()
-        n_low = np.unique(flat & 0xFF).size
-        n_high = np.unique(flat >> 8).size
-        return n_low < 16 and n_high >= 4 * n_low
-
-    def _normalize_byte_order(self, frame: np.ndarray) -> np.ndarray:
-        """Apply :attr:`byte_order` to a freshly received frame.
-
-        In ``"auto"`` mode the decision is made once from the first frame and
-        cached, so a scene that happens to be very uniform later on cannot flip
-        it mid-stream. :meth:`reset_byte_order` clears the cache.
-        """
-        if frame.dtype.itemsize != 2:
-            return frame
-        mode = self.byte_order
-        if mode == "auto":
-            if self._byte_order_detected is None:
-                self._byte_order_detected = (
-                    "swapped" if self._looks_byteswapped(frame) else "native"
-                )
-                if self._byte_order_detected == "swapped":
-                    logger.info(
-                        "Pixel data is byte-swapped (camera sends big-endian); "
-                        "swapping on the host. Set cam.byte_order to override."
-                    )
-            mode = self._byte_order_detected
-        if mode == "swapped":
-            return frame.byteswap()
-        return frame
-
-    def reset_byte_order(self) -> None:
-        """Forget the auto-detected byte order, so the next frame re-detects."""
-        self._byte_order_detected = None
+        self._ir_format_cache = None
+        self._cal_cache = None
 
     def _finish_frame(self, frame: np.ndarray) -> np.ndarray:
-        """Normalize byte order, strip metadata rows, then correct bad pixels."""
-        frame = self._normalize_byte_order(frame)
+        """Strip metadata rows, then correct bad pixels.
+
+        Byte order is handled by the GVSP receiver (see :meth:`start_stream`),
+        not here -- a second host-side swap on top of it was what corrupted
+        frames before, so there is deliberately only one place that can swap.
+        """
         frame = self._strip_metadata(frame)
         if self.correct_bad_pixels:
             frame, _ = replace_bad_pixels(frame, mask=self.bad_pixel_mask)
@@ -772,29 +749,29 @@ class Camera:
             raise CameraError("Not streaming; call start_stream() first.")
 
         if latest:
-            frame = None
+            got = None
             while True:
-                candidate = self._gvsp.get_frame(timeout=timeout if frame is None else 0.0)
+                candidate = self._gvsp.get_frame_with_info(timeout=timeout if got is None else 0.0)
                 if candidate is None:
                     break
-                frame = candidate
-            if frame is None:
-                raise CameraError(
-                    f"No frame received within {timeout:.1f} s. Check:\n"
-                    "  • Firewall allows inbound UDP on the listen port\n"
-                    "  • SC_PACKET_SIZE ≤ network MTU\n"
-                    "  • Camera is not in trigger mode"
-                )
-            return self._finish_frame(frame)
+                got = candidate
+        else:
+            got = self._gvsp.get_frame_with_info(timeout=timeout)
 
-        frame = self._gvsp.get_frame(timeout=timeout)
-        if frame is None:
+        if got is None:
             raise CameraError(
                 f"No frame received within {timeout:.1f} s. Check:\n"
                 "  • Firewall allows inbound UDP on the listen port\n"
                 "  • SC_PACKET_SIZE ≤ network MTU\n"
                 "  • Camera is not in trigger mode"
             )
+
+        frame, info = got
+        # The leader packet states the pixel format actually on the wire; the
+        # PixelFormat register only reports the last request and can disagree
+        # with the stream. Recorded for diagnostics -- the count divisor is
+        # decided from the pixel data itself, not from this.
+        self.last_pixel_format = info.get("pixel_format")
         return self._finish_frame(frame)
 
     def acquire(self, n_frames: int, timeout: float = 30.0) -> list[np.ndarray]:
@@ -824,8 +801,10 @@ class Camera:
                     raise CameraError(
                         f"Timeout: acquired {len(frames)}/{n_frames} frames in {timeout:.1f} s"
                     )
-                frame = self._gvsp.get_frame(timeout=min(remaining, 2.0))
-                if frame is not None:
+                got = self._gvsp.get_frame_with_info(timeout=min(remaining, 2.0))
+                if got is not None:
+                    frame, info = got
+                    self.last_pixel_format = info.get("pixel_format")
                     frames.append(self._finish_frame(frame))
             return frames
         finally:
@@ -923,6 +902,7 @@ class Camera:
         """
         self._require_connected()
         raw = self._gvcp.read_reg(reg.REG_IR_FORMAT)
+        self._ir_format_cache = raw
         return reg.IR_FORMAT_NAMES.get(raw, f"<unknown:{raw}>")
 
     @ir_format.setter
@@ -942,6 +922,7 @@ class Camera:
         if was_streaming:
             self.stop_stream()
         self._gvcp.write_reg(reg.REG_IR_FORMAT, val)
+        self._ir_format_cache = val
         if was_streaming:
             self.start_stream()
 
@@ -958,7 +939,12 @@ class Camera:
         them out first if that matters for your display.
         """
         self._require_connected()
-        fmt = self._gvcp.read_reg(reg.REG_IR_FORMAT)
+        # Cached: this is called once per displayed frame, and a GVCP read is a
+        # UDP round-trip. The ir_format setter keeps the cache honest.
+        fmt = self._ir_format_cache
+        if fmt is None:
+            fmt = self._gvcp.read_reg(reg.REG_IR_FORMAT)
+            self._ir_format_cache = fmt
         scale = reg.IR_FORMAT_KELVIN_PER_COUNT.get(fmt)
         if scale is not None:
             return frame.astype(np.float64) * scale - 273.15
@@ -992,35 +978,30 @@ class Camera:
     def _count_divisor(self, frame: "np.ndarray | None" = None) -> float:
         """Divisor mapping a raw transport pixel to the native 14-bit ADC count.
 
-        ``Mono16`` MSB-aligns the 14-bit value (<<2 -> divide by 4); ``Mono14``
-        is the value directly (divide by 1). Defaults to 4 (Mono16).
+        Almost always 1.0: FLIR streams the 14-bit ADC value right-aligned in a
+        16-bit word, so the transport value *is* the count. The divisor is 4.0
+        only for a genuinely MSB-aligned stream (``uint16 = adc << 2``).
 
-        **The data wins over the register.** The camera will accept a write of
-        ``PixelFormat = Mono14`` while still streaming Mono16, and trusting the
-        register alone then divides by 1 instead of 4 -- inflating counts 4x and
-        pinning every pixel at the block's tmax. A true 14-bit stream cannot
-        exceed 16383, so any frame above that is Mono16 no matter what the
-        register claims. Pass *frame* to enable that check.
+        **Decided from the data, by a fact rather than a threshold.** Shifting
+        left by 2 leaves the bottom two bits constant for every pixel; real
+        14-bit data varies there. That is a structural property of the frame,
+        not a guess, and it does not depend on the scene, the pixel format
+        register, or the leader.
 
-        .. note::
-
-            Call this on a byte-order-normalized frame (anything from
-            :meth:`grab`/:meth:`read` already is). Byte-swapped data also
-            exceeds 16383 and would be misread here as MSB-aligned -- on the
-            A6751sc the ``÷4`` was in fact compensating for the swap rather than
-            undoing a real left-shift, and once the bytes are correct the frame
-            falls inside 14 bits and this returns 1.0. See
-            :meth:`_looks_byteswapped`.
+        This used to default to 4.0 and take ``Mono16`` -- from either the
+        register or the leader -- as proof of MSB alignment. It is not: Mono16
+        describes a 16-bit container, not where the value sits inside it. The
+        wrong divisor is not a subtle bias. Dividing right-aligned counts by 4
+        puts every pixel below the calibration's ``counts_min``, where
+        :func:`apply_calibration` clips them all to the same value, and the
+        whole frame comes back as one flat temperature. That is what a hand at
+        37 C reported as a uniform 10.4 C.
         """
-        if frame is not None and getattr(frame, "size", 0) and int(np.max(frame)) > 16383:
-            return 4.0
-        try:
-            fmt = self.read_enum("PixelFormat")
-        except Exception:
-            return 4.0
-        if "14" in fmt:
+        if frame is None or not getattr(frame, "size", 0):
             return 1.0
-        return 4.0
+        if np.unique(np.asarray(frame).ravel() & 0x3).size == 1 and int(np.max(frame)) > 16383:
+            return 4.0
+        return 1.0
 
     def to_adc_counts(self, frame: np.ndarray) -> np.ndarray:
         """Return *frame* as native 14-bit ADC counts (float).
@@ -1030,17 +1011,15 @@ class Camera:
         :meth:`get_calibration` are in this domain -- so this is the number that
         gets converted to temperature, not the wire value.
 
-        Pass a byte-order-normalized frame (:meth:`grab`/:meth:`read` return
-        one). With the bytes correct, a 14-bit stream already fits in 0-16383
-        and the divisor is 1; a genuinely MSB-aligned Mono16 stream is divided
-        by 4. The division is done in floating point, so any sub-count precision
-        is kept as a fraction rather than truncated.
+        Normally this returns the frame unchanged: the value is already the
+        ADC count. It divides by 4 only for a genuinely MSB-aligned stream,
+        detected from the frame itself -- see :meth:`_count_divisor`.
 
         Example::
 
             f = cam.grab()
-            print(f.max())                      # e.g. 65305  (wire, 16-bit)
-            print(cam.to_adc_counts(f).max())   # e.g. 16326.25  (ADC, 14-bit)
+            print(f.max())                      # e.g. 3553  (14-bit count)
+            print(cam.to_adc_counts(f).max())   # e.g. 3553.0
         """
         return frame.astype(np.float64) / self._count_divisor(frame)
 
@@ -1396,6 +1375,10 @@ class Camera:
         # there -- counts scale directly with integration time).
         exposure = self.exposure_ms
         self._cal_integration_ms = exposure
+        # A different calibration is now live, so the cached coefficients are
+        # stale. Dropping this line would make counts_to_temperature() keep
+        # converting against the previous block.
+        self._cal_cache = None
 
         # Re-level the offset to the integration time the load just set. A
         # failure here leaves a perfectly valid calibration loaded -- it just
@@ -1621,12 +1604,36 @@ class Camera:
             ``temp_order``, ``temp_coeffs``.
         """
         self._require_connected()
+        # A display loop calls this once per frame through
+        # counts_to_temperature(), and resolving the active block walks every
+        # entry in the factory library over GVCP -- tens of UDP round-trips for
+        # a value that only changes when a calibration is loaded. Cache the
+        # active-block answer; load_calibration() clears it. An explicit
+        # *block* is a library query, not the live calibration, so it neither
+        # reads nor fills the cache.
+        if block is None and self._cal_cache is not None:
+            return self._cal_cache
         prev = self._gvcp.read_reg(reg.REG_CAL_INDEX)
         # When no explicit block is requested, point the browse cursor at the
         # calibration actually loaded on the active preset (matched by tag),
         # not wherever the cursor happens to sit, so the coefficients returned
         # are the ones the live stream really uses.
         target = block if block is not None else self._active_calibration_index()
+        if block is None and target is None:
+            # No PS{n}CalibrationTag matched a library entry -- either nothing
+            # is loaded (all tags read empty, seen live on this camera) or the
+            # loaded tag is not in the browse library. Either way the browse
+            # cursor below is an arbitrary block that is NOT what the stream is
+            # using, so every temperature derived from it is meaningless. This
+            # used to fall through silently.
+            warnings.warn(
+                "No factory calibration is loaded on the active preset, so the "
+                "coefficients returned are whichever block the browse cursor "
+                "happens to sit on -- not the one the stream uses, and "
+                "temperatures computed from them are not valid. Call "
+                "load_calibration(index=...) to load one.",
+                stacklevel=2,
+            )
         if target is not None:
             self._gvcp.write_reg(reg.REG_CAL_INDEX, target)
         try:
@@ -1636,7 +1643,7 @@ class Camera:
             t_coeffs = [
                 self.read_float(f"CalibrationQueryTempCoeff{i}Reg") for i in range(t_order + 1)
             ]
-            return {
+            result = {
                 "block": self._gvcp.read_reg(reg.REG_CAL_INDEX),
                 "tmin": self._gvcp.read_float(reg.REG_CAL_TMIN),
                 "tmax": self._gvcp.read_float(reg.REG_CAL_TMAX),
@@ -1659,6 +1666,9 @@ class Camera:
                 "radiance_min": self.read_float("CalibrationQueryMinRadianceReg"),
                 "radiance_max": self.read_float("CalibrationQueryMaxRadianceReg"),
             }
+            if block is None:
+                self._cal_cache = result
+            return result
         finally:
             if target is not None:
                 self._gvcp.write_reg(reg.REG_CAL_INDEX, prev)
@@ -1719,7 +1729,20 @@ class Camera:
 
         # A calibration is fit at one integration time and the counts scale
         # directly with it, so a mismatch silently biases every temperature.
-        if self._cal_integration_ms:
+        if not self._cal_integration_ms:
+            # load_calibration() records the integration time it set. Without
+            # it there is nothing to compare against, so the mismatch check
+            # below is silently skipped -- say so rather than implying the
+            # integration time has been verified.
+            warnings.warn(
+                "No calibration has been loaded through load_calibration() this "
+                "session, so the integration time cannot be checked against the "
+                "calibration it was fit at. If they differ, counts scale with "
+                "integration time and every temperature is biased. Call "
+                "load_calibration(index=...) to set both together.",
+                stacklevel=2,
+            )
+        else:
             try:
                 now_ms = self.exposure_ms
                 if abs(now_ms - self._cal_integration_ms) > 0.01 * self._cal_integration_ms:
@@ -1735,6 +1758,28 @@ class Camera:
                 pass
 
         cal = self.get_calibration()
+
+        # A calibration is only defined between its own counts_min/counts_max;
+        # apply_calibration() clips outside that. If the whole scene sits
+        # outside, every pixel clips to the same bound and the result is one
+        # flat temperature that looks like a real measurement. That has cost
+        # enough debugging time to be worth saying out loud.
+        cmin, cmax = cal.get("counts_min"), cal.get("counts_max")
+        if cmin is not None and cmax is not None and counts.size:
+            adc = counts.astype(np.float64) / self._count_divisor(counts) - self.count_offset
+            out_of_range = float(((adc < cmin) | (adc > cmax)).mean())
+            if out_of_range > 0.5:
+                side = "below" if adc.mean() < cmin else "above"
+                warnings.warn(
+                    f"{out_of_range * 100:.0f}% of pixels are {side} block "
+                    f"{cal.get('block')}'s count range [{cmin}, {cmax}] (scene spans "
+                    f"{adc.min():.0f}-{adc.max():.0f} counts). Those pixels are clipped to "
+                    f"the range ends, so the result is flat or nearly flat and is not a "
+                    f"measurement. Either the wrong calibration block is loaded (see "
+                    f"check_scene_fit()) or the integration time does not match it.",
+                    stacklevel=2,
+                )
+
         return apply_calibration(
             counts,
             cal,
@@ -2082,9 +2127,14 @@ class Camera:
         return self._gvcp.read_reg(addr)
 
     def write_register(self, addr: int, value: int) -> None:
-        """Write a raw 32-bit register value."""
+        """Write a raw 32-bit register value.
+
+        Drops the IR-format and calibration caches, since a raw write can
+        change either and pyFlir cannot tell which register this was.
+        """
         self._require_connected()
         self._gvcp.write_reg(addr, value)
+        self.refresh_caches()
 
     def read_float_register(self, addr: int) -> float:
         """Read a register as IEEE 754 float."""
@@ -2095,6 +2145,7 @@ class Camera:
         """Write a register as IEEE 754 float."""
         self._require_connected()
         self._gvcp.write_float(addr, value)
+        self.refresh_caches()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -2200,7 +2251,7 @@ def apply_calibration(
     tau: float = 1.0,
     return_status: bool = False,
     count_offset: float = 0.0,
-    count_divisor: float = 4.0,
+    count_divisor: float = 1.0,
     method: str = "rbf",
     clip: bool = True,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
@@ -2218,8 +2269,8 @@ def apply_calibration(
     1. counts → radiance: W = Σ counts_coeffs[i] · counts^i − counts_background
     2. radiance → temp:   T = Σ temp_coeffs[i] · W^i
 
-    Counts are first un-shifted from MSB-aligned Mono16 to the native
-    14-bit ADC range when needed (uint16 = adc << 2), then clipped to
+    Counts are taken as native 14-bit ADC values (see *count_divisor*),
+    then clipped to
     [counts_min, counts_max] (out-of-range pixels are flagged in the
     optional *status* output rather than silently extrapolated). Whether
     the temperature polynomial outputs Kelvin or Celsius is resolved
@@ -2293,11 +2344,12 @@ def apply_calibration(
     tmax = float(cal["tmax"])
     background = float(cal.get("counts_background", 0.0))
 
-    # The A6751sc has a 14-bit ADC. The calibration endpoints counts_min/max are
-    # in native 14-bit space. In Mono16 the transport left-justifies the value
-    # (uint16 = adc_14bit << 2), so count_divisor=4 brings it back to 14-bit; in
-    # Mono14 the stream is already 14-bit, so count_divisor=1. Camera.
-    # counts_to_temperature() passes the divisor for the active pixel format.
+    # The A6751sc has a 14-bit ADC and streams the count right-aligned, so the
+    # default divisor is 1 -- the transport value already IS the count. Pass 4
+    # only for a genuinely MSB-aligned stream (uint16 = adc << 2);
+    # Camera._count_divisor() detects that from the frame's low two bits.
+    # Getting this wrong pushes every pixel outside [cmin, cmax], where the
+    # clip below collapses the whole frame to one flat temperature.
     x = counts.astype(np.float64) / count_divisor
 
     # Host-side one-point offset (see Camera.set_offset_reference): the camera's

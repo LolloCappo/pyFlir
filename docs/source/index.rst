@@ -15,9 +15,13 @@ Quickstart
 
     with Camera() as cam:
         cam.load_xml("docs/camera_<serial>.xml")   # cached after first download_xml()
-        cam.frame_rate  = 30.0
-        cam.exposure_ms = 8.0
-        frame = cam.grab()   # numpy (H, W) uint16, metadata rows stripped
+
+        cam.load_calibration(index=0)   # temperature range + its integration time
+        cam.frame_rate = 30.0
+        cam.ir_format  = "TemperatureLinear10mK"   # camera does the radiometry
+
+        frame   = cam.grab()                   # numpy (H, W) uint16, metadata stripped
+        celsius = cam.frame_to_celsius(frame)  # degrees C
 
 See :doc:`getting_started` for installation and first contact.
 
@@ -31,7 +35,6 @@ Contents
    camera
    streaming
    troubleshooting
-   examples
    changelog
 
 Indices and tables

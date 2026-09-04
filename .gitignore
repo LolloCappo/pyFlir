@@ -24,3 +24,6 @@ camera_*.xml
 
 # Sphinx build output
 docs/_build/
+
+# Local debugging / diagnostic scripts, not part of the package
+scratchpad/
